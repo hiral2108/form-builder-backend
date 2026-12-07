@@ -3,9 +3,21 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Users\ShopifyAuthLoginController;
 
+/*
+|--------------------------------------------------------------------------
+| Web Routes
+|--------------------------------------------------------------------------
+|
+| Here is where you can register web routes for your application. These
+| routes are loaded by the RouteServiceProvider and all of them will
+| be assigned to the "web" middleware group. Make something great!
+|
+*/
+
 Route::get('/', function () {
     return view('welcome');
 });
 
 Route::post('shopify/webhook',[ShopifyAuthLoginController::class,'uninstall'])->name('uninstall');
 Route::post('/shopify/webhooks/shop-update', [ShopifyAuthLoginController::class, 'shopUpdateWebhook'])->name('shopify.webhook.shop-update');
+Route::post('/shopify/webhooks/compliance', [ShopifyAuthLoginController::class, 'complianceWebhook'])->name('shopify.webhook.compliance');

@@ -4,13 +4,11 @@ namespace App\Http\Controllers\Users;
 
 use App\Http\Controllers\Controller;
 use App\Mail\FirstWidgetMailTemplate;
-use App\Models\AdminUser;
 use App\Models\CtaImage;
 use App\Models\EmailTemplate;
 use App\Models\Widget;
 use App\Models\WidgetSetting;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
 
@@ -26,22 +24,7 @@ class WidgetSettingController extends Controller
             ], 400);
         }
 
-        $token = preg_replace('/^Bearer\s+/i', '', $request->header('Authorization'));
-        if (! $token) {
-            return response()->json(['error' => 'Invalid token'], 401);
-        }
-
-        $userData = AdminUser::select(DB::raw('admin_users.*,user_tokens.user_token AS unique_key'))
-            ->leftJoin('user_tokens', 'user_tokens.shop_id', '=', 'admin_users.id')
-            ->where('user_tokens.user_token', $token)
-            ->first();
-
-        if (! $userData) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Invalid User',
-            ], 401);
-        }
+        $userData = $this->authUser($request);
 
         $widget = Widget::where('unique_id', $request->widget_id)
             ->where('user_id', $userData->id)
@@ -102,7 +85,17 @@ class WidgetSettingController extends Controller
         }
         $displayRuleSettings = json_encode($displayRuleSettings);
 
-        $submissionSettings = json_encode($request->input('submission_setting', []));
+        $submissionSettingInput = $request->input('submission_setting', []);
+        if (is_array($submissionSettingInput)) {
+            if (array_key_exists('messageToShow', $submissionSettingInput)) {
+                $submissionSettingInput['messageToShow'] = sanitize_rich_html($submissionSettingInput['messageToShow']);
+            }
+            if (array_key_exists('customUrl', $submissionSettingInput)) {
+                $submissionSettingInput['customUrl'] = sanitize_redirect_url($submissionSettingInput['customUrl']);
+            }
+        }
+        $submissionSettings = json_encode($submissionSettingInput);
+        $deviceSetting = json_encode($request->input('devices', []));
         $timeDelaySettings = json_encode($request->input('time_delay_setting', []));
         $scrollBasedSettings = json_encode($request->input('scroll_based_setting', []));
 
@@ -111,6 +104,7 @@ class WidgetSettingController extends Controller
             'form_style_setting' => $formStyleSettings,
             'display_rule_setting' => $displayRuleSettings,
             'submission_setting' => $submissionSettings,
+            'devices' => $deviceSetting,
             'time_delay_setting' => $timeDelaySettings,
             'scroll_based_setting' => $scrollBasedSettings,
         ];
@@ -142,7 +136,7 @@ class WidgetSettingController extends Controller
                 $userData->update();
 
                 $email_templates = EmailTemplate::where('key', 'WIDGET_MAIL')->first();
-                if (! empty($email_templates) && env('TEST_MAIL') && ! empty($userData->email) && filter_var($userData->email, FILTER_VALIDATE_EMAIL)) {
+                if (! empty($email_templates) && config('services.slack.test_mail') && ! empty($userData->email) && filter_var($userData->email, FILTER_VALIDATE_EMAIL)) {
                     Mail::to($userData->email)->send(new FirstWidgetMailTemplate($email_templates, $userData->email, $userData->identifier));
                 }
             }
@@ -174,22 +168,7 @@ class WidgetSettingController extends Controller
             'message' => 'Invalid request, please try again later',
         ];
 
-        $token = preg_replace('/^Bearer\s+/i', '', $request->header('Authorization'));
-        if (! $token) {
-            return response()->json(['error' => 'Invalid token'], 401);
-        }
-
-        $userData = AdminUser::select(DB::raw('admin_users.*'))
-            ->leftJoin('user_tokens', 'user_tokens.shop_id', '=', 'admin_users.id')
-            ->where('user_tokens.user_token', $token)
-            ->first();
-
-        if (! $userData) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Invalid User',
-            ], 401);
-        }
+        $userData = $this->authUser($request);
 
         $widget = Widget::where('unique_id', $request->widget_id)
             ->where('user_id', $userData->id)
@@ -218,6 +197,7 @@ class WidgetSettingController extends Controller
                 'form_style_setting' => json_decode($widgetSetting->form_style_setting, true),
                 'display_rule_setting' => json_decode($widgetSetting->display_rule_setting, true),
                 'submission_setting' => json_decode($widgetSetting->submission_setting, true),
+                'device_setting' => json_decode($widgetSetting->devices, true),
                 'time_delay_setting' => json_decode($widgetSetting->time_delay_setting, true),
                 'scroll_based_setting' => json_decode($widgetSetting->scroll_based_setting, true),
                 'page_rule_setting' => json_decode($widgetSetting->page_rule_setting, true),
@@ -238,22 +218,7 @@ class WidgetSettingController extends Controller
             'image' => 'required|image|mimes:jpeg,png,jpg,gif,webp|max:1024',
         ]);
 
-        $token = preg_replace('/^Bearer\s+/i', '', $request->header('Authorization'));
-        if (! $token) {
-            return response()->json(['error' => 'Invalid token'], 401);
-        }
-
-        $userData = AdminUser::select(DB::raw('admin_users.*,user_tokens.user_token AS unique_key'))
-            ->leftJoin('user_tokens', 'user_tokens.shop_id', '=', 'admin_users.id')
-            ->where('user_tokens.user_token', $token)
-            ->first();
-
-        if (! $userData) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Invalid User',
-            ], 401);
-        }
+        $userData = $this->authUser($request);
 
         $year = date('Y');
         $month = date('m');
@@ -268,10 +233,15 @@ class WidgetSettingController extends Controller
         // Handle image file
         if ($request->hasFile('image')) {
             $file = $request->file('image');
-            $filename = Str::random(8).'-'.$file->getClientOriginalName();
+            // Extension comes from the detected content type, never from the client-supplied name.
+            $extension = $file->guessExtension();
+            if (! in_array($extension, ['jpeg', 'jpg', 'png', 'gif', 'webp'], true)) {
+                return response()->json(['message' => 'Unsupported image type'], 422);
+            }
+            $filename = Str::random(32).'.'.$extension;
             $file->move($folderPath, $filename);
 
-            $filePath = env('APP_IMAGE_URL')."uploads/{$year}/{$month}/{$filename}";
+            $filePath = config('services.shopify.image_url')."uploads/{$year}/{$month}/{$filename}";
 
             $ctaImage = new CtaImage;
             $ctaImage->img_name = $filename;
@@ -289,22 +259,7 @@ class WidgetSettingController extends Controller
 
     public function remove_image(Request $request)
     {
-        $token = preg_replace('/^Bearer\s+/i', '', $request->header('Authorization'));
-        if (! $token) {
-            return response()->json(['error' => 'Invalid token'], 401);
-        }
-
-        $userData = AdminUser::select(DB::raw('admin_users.*,user_tokens.user_token AS unique_key'))
-            ->leftJoin('user_tokens', 'user_tokens.shop_id', '=', 'admin_users.id')
-            ->where('user_tokens.user_token', $token)
-            ->first();
-
-        if (! $userData) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Invalid User',
-            ], 401);
-        }
+        $userData = $this->authUser($request);
 
         $existingImage = CtaImage::where('img_name', $request->image_name)->where('shop_id', $userData->id)->first();
         if (! $existingImage) {

@@ -10,12 +10,20 @@ class Shopifyapi {
 
     public function __construct($config = array()) {
         if (isset($config['shop_domain'])) {
+            if (!self::isValidShopDomain($config['shop_domain'])) {
+                throw new \InvalidArgumentException('Invalid Shopify shop domain.');
+            }
             $this->name = "Shopifyapi";
             $this->shop_domain = $config['shop_domain'];
             $this->token = $config['token'];
             $this->api_key = $config['api_key'];
             $this->secret = $config['secret'];
         }
+    }
+
+    // Only *.myshopify.com hosts may ever receive requests (or the app secret) from this class
+    public static function isValidShopDomain($shop) {
+        return is_string($shop) && preg_match('/^[a-z0-9][a-z0-9\-]*\.myshopify\.com$/i', $shop) === 1;
     }
 
     // Get the URL required to request authorization
@@ -31,7 +39,12 @@ class Shopifyapi {
     public function getAccessToken($code) {
         // POST to  POST https://SHOP_NAME.myshopify.com/admin/oauth/access_token
         $url = "https://{$this->shop_domain}/admin/oauth/access_token";
-        $payload = "client_id={$this->api_key}&client_secret={$this->secret}&code=$code&expiring=1";
+        $payload = http_build_query([
+            'client_id' => $this->api_key,
+            'client_secret' => $this->secret,
+            'code' => $code,
+            'expiring' => 1,
+        ]);
         $response = $this->curlHttpApiRequest('POST', $url, '', $payload, array());
         $response = json_decode($response, true);
         return $response;
@@ -70,9 +83,7 @@ class Shopifyapi {
         $response = json_decode($response, true);
 
 //        print_r($response['errors']);exit;
-//        if (isset($response['errors']) or ( $this->last_response_headers['http_status_code'] >= 400)) {
-        if (isset($response['errors']) or ( $this->last_response_headers['http_status_message'] >= 400)) {
-//            echo "<pre>";print_r($response);echo "</pre>";exit;
+        if (isset($response['errors']) or ( (int) $this->last_response_headers['http_status_code'] >= 400)) {
             throw new ShopifyApiException($method, $path, $params, $this->last_response_headers, $response);
         }
         return (is_array($response) and ( count($response) > 0)) ? array_shift($response) : $response;
@@ -176,7 +187,7 @@ class Shopifyapi {
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
         curl_setopt($ch, CURLOPT_MAXREDIRS, 3);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
         curl_setopt($ch, CURLOPT_USERAGENT, 'HAC');
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 500);
@@ -292,8 +303,7 @@ class Shopifyapi {
 
 
 
-//        if (isset($response['errors']) or ( $this->last_response_headers['http_status_code'] >= 400)) {
-        if (isset($response['errors']) or ( $this->last_response_headers['http_status_message'] >= 400)) {
+        if (isset($response['errors']) or ( (int) $this->last_response_headers['http_status_code'] >= 400)) {
             throw new ShopifyApiException($method, $path, $params, $this->last_response_headers, $response);
         }
 
@@ -319,7 +329,7 @@ class ShopifyApiException extends Exception {
         $this->params = $params;
         $this->response_headers = $response_headers;
         $this->response = $response;
-        parent::__construct($response_headers['http_status_message'], $response_headers['http_status_message']);
+        parent::__construct($response_headers['http_status_message'] ?? 'Shopify API error', (int) ($response_headers['http_status_code'] ?? 0));
 
     }
 
