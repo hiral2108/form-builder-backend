@@ -14,6 +14,7 @@ use App\Models\RecurringPlanCharge;
 use App\Models\Submission;
 use App\Models\UserToken;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
@@ -211,6 +212,12 @@ class ShopifyAuthLoginController extends Controller
         }
 
         $adminUserData = AdminUser::where('shop_url', $shop)->first();
+        if (! $adminUserData || empty($adminUserData->token) || ! Shopifyapi::isValidShopDomain($shop)) {
+            Log::warning('checkWebhook skipped: shop or token missing', ['shop' => $shop]);
+
+            return;
+        }
+
         $token = $adminUserData->token;
         $params = [
             'shop_domain' => $shop,
@@ -221,11 +228,21 @@ class ShopifyAuthLoginController extends Controller
         $shopifyapi = new Shopifyapi($params);
 
         /*  Get Shop Info from shop.json file */
-        $shopdata = $shopifyapi->call('GET', '/admin/api/'.config('services.shopify.version').'/shop.json', '', $token);
+        try {
+            $shopdata = $shopifyapi->call('GET', '/admin/api/'.config('services.shopify.version').'/shop.json', '', $token);
+        } catch (\Throwable $e) {
+            Log::warning('checkWebhook failed to fetch shop.json', ['shop' => $shop, 'error' => $e->getMessage()]);
 
-        $user = AdminUser::where('shop_url', $shop)->first();
-        $id = $user->id;
-        $userData = AdminUser::find($id);
+            return;
+        }
+
+        if (! is_array($shopdata)) {
+            Log::warning('checkWebhook received non-array shop.json response', ['shop' => $shop]);
+
+            return;
+        }
+
+        $userData = $adminUserData;
         $userData->shop_owner_name = $shopdata['shop_owner'];
         $userData->name = $shopdata['shop_owner'];
         $userData->shop_hash = md5(base64_encode(md5($shop)));
@@ -332,11 +349,11 @@ class ShopifyAuthLoginController extends Controller
             $userData->updated_at = now();
             $userData->update();
 
-            $planData = RecurringPlanCharge::where('store', $storeData->id)->where('charge_id', $storeData->charge_id)->first();
-            $id = $planData->id;
-            $updateData = RecurringPlanCharge::find($id);
-            $updateData->is_deleted = 1;
-            $updateData->update();
+            if (! empty($storeData->charge_id)) {
+                RecurringPlanCharge::where('store', $storeData->id)
+                    ->where('charge_id', $storeData->charge_id)
+                    ->update(['is_deleted' => 1]);
+            }
         }
     }
 
@@ -417,6 +434,17 @@ class ShopifyAuthLoginController extends Controller
                 $existingImage->is_used = 0;
                 $existingImage->updated_at = now();
                 $existingImage->update();
+            }
+        }
+
+        $allWidgets = Widget::where('user_id', $shopId)->get(['id', 'unique_id']);
+        if ($allWidgets->isNotEmpty()) {
+            Submission::whereIn('widget_id', $allWidgets->pluck('id'))->delete();
+            foreach ($allWidgets as $w) {
+                $uploadDir = storage_path('app/submission_files/'.$w->unique_id);
+                if (is_dir($uploadDir)) {
+                    File::deleteDirectory($uploadDir);
+                }
             }
         }
 

@@ -21,12 +21,16 @@ class WidgetListController extends Controller
 
         $userData = $this->authUser($request);
 
-        $widgetTitle = $request->title;
-        if (! $widgetTitle) {
+        $validated = $request->validate([
+            'title' => 'required|string|min:3|max:255',
+        ]);
+        $widgetTitle = trim($validated['title']);
+
+        if ($this->hasReachedFormLimit($userData)) {
             return response()->json([
                 'status' => 0,
-                'message' => 'Form title is required',
-            ]);
+                'message' => 'Free plan allows only 1 form. Please upgrade your plan.',
+            ], 403);
         }
 
         $widget = new Widget;
@@ -57,6 +61,15 @@ class WidgetListController extends Controller
         $userData = $this->authUser($request);
 
         $time = $request->filter ?? $request->time;
+        $allowedFilters = ['today', 'yesterday', 'this_week', 'last_7_days', 'last_30_days', 'this_month', 'this_year', 'all_time', 'custom'];
+
+        if ($time !== null && $time !== '' && (! is_string($time) || ! in_array($time, $allowedFilters, true))) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Invalid filter selected',
+            ], 422);
+        }
+
         if (! empty($time) && isset($time)) {
             if ($time == 'today') {
                 $widgetData = Widget::leftJoin('widget_settings', function ($join) {
@@ -298,10 +311,15 @@ class WidgetListController extends Controller
                     ->orderBy('widgets.created_at', 'desc')
                     ->paginate(config('global.pagination_limit'));
             } elseif ($time == 'custom') {
-                $startDateStr = $request->start_date ?? date('Y-m-d');
-                $endDateStr = $request->end_date ?? date('Y-m-d');
-                $startDate = date('Y-m-d 00:00:00', strtotime($startDateStr));
-                $endDate = date('Y-m-d 23:59:59', strtotime($endDateStr));
+                $range = parse_valid_date_range($request->start_date, $request->end_date);
+                if (! $range) {
+                    return response()->json([
+                        'status' => 0,
+                        'message' => 'Valid start and end dates are required',
+                    ], 422);
+                }
+                $startDate = date('Y-m-d 00:00:00', $range[0]);
+                $endDate = date('Y-m-d 23:59:59', $range[1]);
 
                 $widgetData = Widget::leftJoin('widget_settings', function ($join) {
                     $join->on('widgets.unique_id', '=', 'widget_settings.widget_id');
@@ -402,17 +420,6 @@ class WidgetListController extends Controller
                 ->paginate(config('global.pagination_limit'));
         }
 
-        if ($widgetData->isEmpty()) {
-            return response()->json([
-                'status' => 1,
-                'widgetList' => [],
-                'totalWidget' => 0,
-                'activeWidget' => 0,
-                'inActiveWidget' => 0,
-                'message' => 'No form found',
-            ]);
-        }
-
         $totalWidget = Widget::where('user_id', $userData->id)
             ->where('is_deleted', 0)
             ->count();
@@ -433,7 +440,7 @@ class WidgetListController extends Controller
             'totalWidget' => $totalWidget,
             'activeWidget' => $activeWidget,
             'inActiveWidget' => $inActiveWidget,
-            'message' => 'Form list fetched successfully',
+            'message' => $totalWidget === 0 ? 'No form found' : 'Form list fetched successfully',
         ]);
 
     }
@@ -445,19 +452,17 @@ class WidgetListController extends Controller
             'message' => 'Invalid request, please try again later',
         ];
 
-        if (! $request->filled('widget_id') || ! $request->filled('widget_status')) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Form ID or status missing',
-            ], 422);
-        }
+        $validated = $request->validate([
+            'widget_id' => 'required|string|max:64',
+            'widget_status' => 'required|integer|in:0,1',
+        ]);
 
         $userData = $this->authUser($request);
 
-        $widget = Widget::where('unique_id', $request->widget_id)->where('user_id', $userData->id)->where('is_deleted', 0)->first();
+        $widget = Widget::where('unique_id', $validated['widget_id'])->where('user_id', $userData->id)->where('is_deleted', 0)->first();
 
         if ($widget) {
-            $widget->widget_status = $request->widget_status;
+            $widget->widget_status = (int) $validated['widget_status'];
             $widget->save();
 
             $totalWidget = Widget::where('user_id', $userData->id)
@@ -483,6 +488,8 @@ class WidgetListController extends Controller
             ];
         } else {
             $response['message'] = 'Form not found';
+
+            return response()->json($response, 404);
         }
 
         return response()->json($response);
@@ -495,19 +502,17 @@ class WidgetListController extends Controller
             'message' => 'Invalid request, please try again later',
         ];
 
-        if (! $request->filled('widget_id') || ! $request->filled('title')) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Form ID or title missing',
-            ], 422);
-        }
+        $validated = $request->validate([
+            'widget_id' => 'required|string|max:64',
+            'title' => 'required|string|min:3|max:255',
+        ]);
 
         $userData = $this->authUser($request);
 
-        $widgetData = Widget::where('unique_id', $request->widget_id)->where('user_id', $userData->id)->where('is_deleted', 0)->first();
+        $widgetData = Widget::where('unique_id', $validated['widget_id'])->where('user_id', $userData->id)->where('is_deleted', 0)->first();
 
         if ($widgetData) {
-            $widgetData->title = $request->title;
+            $widgetData->title = trim($validated['title']);
             $widgetData->update();
 
             $response = [
@@ -516,6 +521,8 @@ class WidgetListController extends Controller
             ];
         } else {
             $response['message'] = 'Form not found';
+
+            return response()->json($response, 404);
         }
 
         return response()->json($response);
@@ -561,16 +568,14 @@ class WidgetListController extends Controller
     public function clone_widget(Request $request)
     {
 
-        if (! $request->filled('widget_id') || ! $request->filled('title')) {
-            return response()->json([
-                'status' => 0,
-                'message' => 'Widget ID or title missing',
-            ], 422);
-        }
+        $validated = $request->validate([
+            'widget_id' => 'required|string|max:64',
+            'title' => 'required|string|min:3|max:255',
+        ]);
 
         $userData = $this->authUser($request);
 
-        $widgetData = Widget::where('unique_id', $request->widget_id)->where('user_id', $userData->id)->where('is_deleted', 0)->first();
+        $widgetData = Widget::where('unique_id', $validated['widget_id'])->where('user_id', $userData->id)->where('is_deleted', 0)->first();
         if (! $widgetData) {
             return response()->json([
                 'status' => 0,
@@ -578,8 +583,15 @@ class WidgetListController extends Controller
             ], 403);
         }
 
+        if ($this->hasReachedFormLimit($userData)) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Free plan allows only 1 form. Please upgrade your plan.',
+            ], 403);
+        }
+
         $widget = new Widget;
-        $widget->title = $request->title;
+        $widget->title = trim($validated['title']);
         $widget->unique_id = Str::uuid();
         $widget->widget_status = $widgetData->widget_status;
         $widget->user_id = $userData->id;
@@ -609,5 +621,16 @@ class WidgetListController extends Controller
             'status' => 1,
             'message' => 'Form cloned successfully',
         ], 200);
+    }
+
+    private function hasReachedFormLimit($userData): bool
+    {
+        if ((int) $userData->plan_id > 1) {
+            return false;
+        }
+
+        return Widget::where('user_id', $userData->id)
+            ->where('is_deleted', 0)
+            ->count() >= 1;
     }
 }

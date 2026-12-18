@@ -136,6 +136,7 @@ Route::post('/shopify/addUser', [ShopifyAuthLoginController::class, 'addUser'])-
 
 Route::post('get_forms_data', [ShopifyFrontController::class, 'get_forms_data'])->name('get_forms_data');
 Route::post('submit_form', [ShopifyFrontController::class, 'submit_form'])->name('submit_form')->middleware('throttle:20,1');
+Route::get('submission-files', [ShopifyFrontController::class, 'download_submission_file'])->name('submission.file');
 Route::post('visitors', [ShopifyFrontController::class, 'update_visitors'])->name('visitors')->middleware('throttle:30,1');
 Route::post('view_widget', [ShopifyFrontController::class, 'view_widget'])->name('view_widget')->middleware('throttle:30,1');
 Route::post('click_widget', [ShopifyFrontController::class, 'click_widget'])->name('click_widget')->middleware('throttle:30,1');

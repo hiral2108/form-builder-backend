@@ -6,7 +6,14 @@ use App\Models\AdminUser;
 if (! function_exists('check_theme_embeded_status')) {
     function check_theme_embeded_status($shop, $token)
     {
+        if (! Shopifyapi::isValidShopDomain($shop) || empty($token)) {
+            return 0;
+        }
+
         $userData = AdminUser::where('shop_url', $shop)->first();
+        if (! $userData) {
+            return 0;
+        }
 
         $params = [
             'shop_domain' => $shop,
@@ -20,26 +27,28 @@ if (! function_exists('check_theme_embeded_status')) {
         $app_block_templates = ['product', 'collection', 'index'];
         $store_theme_id = '';
 
-        if (isset($store_themes['themes']) && ! empty($store_themes['themes'])) {
+        if (isset($store_themes['themes']) && is_array($store_themes['themes'])) {
             foreach ($store_themes['themes'] as $store_theme) {
                 if (isset($store_theme['role']) && $store_theme['role'] == 'main') {
-                    $store_theme_id = $store_theme['id'];
+                    $store_theme_id = $store_theme['id'] ?? '';
                     break;
                 }
             }
         }
         $app_embeded_notification = 0;
-        $store_theme_settings = $shopifyapi->directrequest($shop, $token, 'GET', '/admin/api/'.config('services.shopify.version').'/themes/'.$store_theme_id.'/assets.json?asset[key]=config/settings_data.json');
         $setting_value = [];
-        if (isset($store_theme_settings['asset']['value'])) {
-            $setting_value = json_decode($store_theme_settings['asset']['value'], true);
+        if ($store_theme_id !== '') {
+            $store_theme_settings = $shopifyapi->directrequest($shop, $token, 'GET', '/admin/api/'.config('services.shopify.version').'/themes/'.$store_theme_id.'/assets.json?asset[key]=config/settings_data.json');
+            if (isset($store_theme_settings['asset']['value'])) {
+                $setting_value = json_decode($store_theme_settings['asset']['value'], true) ?: [];
+            }
         }
 
-        if (isset($setting_value['current']['blocks']) && $setting_value['current']['blocks']) {
+        if (! empty($setting_value['current']['blocks']) && is_array($setting_value['current']['blocks'])) {
             foreach ($setting_value['current']['blocks'] as $blocks) {
-
-                if (strpos($blocks['type'], config('services.shopify.extension_id')) !== false) {
-                    if ($blocks['disabled'] == 1) {
+                $blockType = (string) ($blocks['type'] ?? '');
+                if ($blockType !== '' && strpos($blockType, (string) config('services.shopify.extension_id')) !== false) {
+                    if (! empty($blocks['disabled']) && $blocks['disabled'] == 1) {
                         $app_embeded_notification = 1;
                     } else {
                         $app_embeded_notification = 2;
@@ -65,6 +74,76 @@ if (! function_exists('check_theme_embeded_status')) {
     }
 }
 
+if (! function_exists('checkThemeAppBlock')) {
+    function checkThemeAppBlock($userData)
+    {
+        if (! $userData || ! Shopifyapi::isValidShopDomain($userData->shop_url) || empty($userData->token)) {
+            return 0;
+        }
+
+        $params = [
+            'shop_domain' => $userData->shop_url,
+            'token' => $userData->token,
+            'api_key' => config('services.shopify.key'),
+            'secret' => config('services.shopify.secret'),
+        ];
+        $shopifyapi = new Shopifyapi($params);
+        $acceptsAppBlock = 0;
+        $store_themes = $shopifyapi->directrequest($userData->shop_url, $userData->token, 'GET', '/admin/api/'.config('services.shopify.version').'/themes.json');
+        $app_block_templates = ['product', 'collection', 'index'];
+        $store_theme_id = '';
+        if (isset($store_themes['themes']) && is_array($store_themes['themes'])) {
+            foreach ($store_themes['themes'] as $store_theme) {
+                if (isset($store_theme['role']) && $store_theme['role'] == 'main') {
+                    $store_theme_id = $store_theme['id'] ?? '';
+                    break;
+                }
+            }
+
+            if ($store_theme_id === '') {
+                return 0;
+            }
+
+            foreach ($app_block_templates as $block_template) {
+                $store_block_template_asset = $shopifyapi->directrequest($userData->shop_url, $userData->token, 'GET', '/admin/api/'.config('services.shopify.version').'/themes/'.$store_theme_id.'/assets.json?asset[key]=templates/'.$block_template.'.json');
+                if (! empty($store_block_template_asset['asset']['value'])) {
+                    $asset_value = json_decode($store_block_template_asset['asset']['value'], true);
+                    if (! empty($asset_value['sections']) && is_array($asset_value['sections'])) {
+                        foreach ($asset_value['sections'] as $key => $value) {
+                            $sectionType = (string) ($value['type'] ?? '');
+                            if ($key == 'main' && $sectionType !== '' && strpos($sectionType, 'main-') !== false) {
+                                $store_block_liquid_asset = $shopifyapi->directrequest($userData->shop_url, $userData->token, 'GET', '/admin/api/'.config('services.shopify.version').'/themes/'.$store_theme_id.'/assets.json?asset[key]=sections/'.$sectionType.'.liquid');
+                                $liquid_asset_value = $store_block_liquid_asset['asset']['value'] ?? '';
+                                if ($liquid_asset_value === '') {
+                                    continue;
+                                }
+
+                                $match = preg_match('/\{\%\s+schema\s+\%\}([\s\S]*?)\{\%\s+endschema\s+\%\}/m', $liquid_asset_value, $matches);
+                                if (! $match || ! isset($matches[1])) {
+                                    continue;
+                                }
+
+                                $schema = json_decode($matches[1], true);
+
+                                if (is_array($schema) && array_key_exists('blocks', $schema) && is_array($schema['blocks'])) {
+                                    foreach ($schema['blocks'] as $block) {
+                                        if (array_key_exists('type', (array) $block) && $block['type'] === '@app') {
+                                            $acceptsAppBlock = 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+        }
+
+        return $acceptsAppBlock;
+    }
+}
 if (! function_exists('checkThemeAppBlock')) {
     function checkThemeAppBlock($userData)
     {
@@ -524,6 +603,8 @@ if (! function_exists('sanitize_rich_html')) {
                         $keep = preg_match('/^\s*(https?:|mailto:|tel:)/i', $value) === 1;
                     } elseif (in_array($name, ['target', 'rel'], true) && $tag === 'a') {
                         $keep = true;
+                    } elseif ($name === 'data-list' && $tag === 'li') {
+                        $keep = in_array(strtolower(trim($value)), ['ordered', 'bullet', 'checked', 'unchecked'], true);
                     } elseif ($name === 'src' && $tag === 'img') {
                         // Images may only load over http(s) or be an inline raster image (never SVG).
                         $keep = preg_match('#^[[:space:]]*(https?://|data:image/(png|jpe?g|gif|webp);base64,)#i', $value) === 1;
@@ -586,5 +667,37 @@ if (! function_exists('sanitize_redirect_url')) {
         $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
 
         return in_array($scheme, ['http', 'https'], true) && filter_var($url, FILTER_VALIDATE_URL) ? $url : '';
+    }
+}
+
+if (! function_exists('parse_valid_date_range')) {
+    /**
+     * Validates start/end date strings (must be real calendar dates with start <= end).
+     */
+    function parse_valid_date_range($startDate, $endDate): ?array
+    {
+        if (! is_string($startDate) || ! is_string($endDate) || trim($startDate) === '' || trim($endDate) === '') {
+            return null;
+        }
+
+        $startParsed = date_parse(trim($startDate));
+        $endParsed = date_parse(trim($endDate));
+
+        if (
+            $startParsed['error_count'] > 0 || $startParsed['warning_count'] > 0 ||
+            $endParsed['error_count'] > 0 || $endParsed['warning_count'] > 0 ||
+            ! checkdate((int) $startParsed['month'], (int) $startParsed['day'], (int) $startParsed['year']) ||
+            ! checkdate((int) $endParsed['month'], (int) $endParsed['day'], (int) $endParsed['year'])
+        ) {
+            return null;
+        }
+
+        $startTs = strtotime(trim($startDate));
+        $endTs = strtotime(trim($endDate));
+        if ($startTs === false || $endTs === false || $startTs > $endTs) {
+            return null;
+        }
+
+        return [$startTs, $endTs];
     }
 }

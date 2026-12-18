@@ -35,6 +35,13 @@ class DashboardController extends Controller
 
         $time = $request->filter ?? $request->time;
 
+        if (! is_string($time)) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Invalid filter selected',
+            ], 422);
+        }
+
         if (! empty($time)) {
             if ($time == 'today' || $time == 'yesterday') {
                 $totalViews = WidgetView::select(DB::raw('SUM(widget_views.mobile_view) As mobileView, SUM(widget_views.desktop_view) As desktopView, SUM(widget_views.mobile_click) As mobileClick, SUM(widget_views.desktop_click) As desktopClick'))
@@ -212,10 +219,15 @@ class DashboardController extends Controller
                     $viewData[] = $data['views'];
                 }
             } elseif ($time == 'custom') {
-                $startDateStr = $request->start_date ?? date('Y-m-d');
-                $endDateStr = $request->end_date ?? date('Y-m-d');
-                $startDate = date('Y-m-d 00:00:00', strtotime($startDateStr));
-                $endDate = date('Y-m-d 23:59:59', strtotime($endDateStr));
+                $range = parse_valid_date_range($request->start_date, $request->end_date);
+                if (! $range) {
+                    return response()->json([
+                        'status' => 0,
+                        'message' => 'Valid start and end dates are required',
+                    ], 422);
+                }
+                $startDate = date('Y-m-d 00:00:00', $range[0]);
+                $endDate = date('Y-m-d 23:59:59', $range[1]);
                 $dateDiff = strtotime($endDate) - strtotime($startDate);
                 $numOfDays = round($dateDiff / (60 * 60 * 24));
 
@@ -228,52 +240,42 @@ class DashboardController extends Controller
 
                 if ($numOfDays > 365) {
                     $dataSet = [];
-                    $startDateTs = strtotime($startDate);
-                    $endDateTs = strtotime($endDate);
-                    $stepVal = '+1 year';
-                    while ($startDateTs <= $endDateTs) {
-                        $dateList[] = date('Y', $startDateTs);
-                        $dataSet[date('Y', $startDateTs)] = [
+                    $startYear = (int) date('Y', strtotime($startDate));
+                    $endYear = (int) date('Y', strtotime($endDate));
+                    for ($year = $startYear; $year <= $endYear; $year++) {
+                        $yearKey = (string) $year;
+                        $dateList[] = $yearKey;
+                        $dataSet[$yearKey] = [
                             'clicks' => 0,
                             'views' => 0,
                         ];
-                        $startDateTs = strtotime($stepVal, $startDateTs);
                     }
                     foreach ($records as $record) {
                         $date = date('Y', strtotime($record->created_date));
                         if (isset($dataSet[$date])) {
                             $dataSet[$date]['clicks'] += ($record->mobile_click ?? 0) + ($record->desktop_click ?? 0);
                             $dataSet[$date]['views'] += ($record->mobile_view ?? 0) + ($record->desktop_view ?? 0);
-                        } else {
-                            $dataSet[$date] = [
-                                'clicks' => ($record->mobile_click ?? 0) + ($record->desktop_click ?? 0),
-                                'views' => ($record->mobile_view ?? 0) + ($record->desktop_view ?? 0),
-                            ];
                         }
                     }
                 } elseif ($numOfDays > 31) {
                     $dataSet = [];
-                    $startDateTs = strtotime($startDate);
-                    $endDateTs = strtotime($endDate);
-                    $stepVal = '+1 month';
-                    while ($startDateTs <= $endDateTs) {
-                        $dateList[] = date('M', $startDateTs);
-                        $dataSet[date('m', $startDateTs)] = [
+                    $cursorTs = strtotime(date('Y-m-01', strtotime($startDate)));
+                    $endMonthTs = strtotime(date('Y-m-01', strtotime($endDate)));
+                    $spansMultipleYears = date('Y', $cursorTs) !== date('Y', $endMonthTs);
+                    while ($cursorTs <= $endMonthTs) {
+                        $monthKey = date('Y-m', $cursorTs);
+                        $dateList[] = $spansMultipleYears ? date('M Y', $cursorTs) : date('M', $cursorTs);
+                        $dataSet[$monthKey] = [
                             'clicks' => 0,
                             'views' => 0,
                         ];
-                        $startDateTs = strtotime($stepVal, $startDateTs);
+                        $cursorTs = strtotime('+1 month', $cursorTs);
                     }
                     foreach ($records as $record) {
-                        $date = date('m', strtotime($record->created_date));
+                        $date = date('Y-m', strtotime($record->created_date));
                         if (isset($dataSet[$date])) {
                             $dataSet[$date]['clicks'] += ($record->mobile_click ?? 0) + ($record->desktop_click ?? 0);
                             $dataSet[$date]['views'] += ($record->mobile_view ?? 0) + ($record->desktop_view ?? 0);
-                        } else {
-                            $dataSet[$date] = [
-                                'clicks' => ($record->mobile_click ?? 0) + ($record->desktop_click ?? 0),
-                                'views' => ($record->mobile_view ?? 0) + ($record->desktop_view ?? 0),
-                            ];
                         }
                     }
                 } else {
@@ -306,6 +308,8 @@ class DashboardController extends Controller
                     $clickData[] = $data['clicks'];
                     $viewData[] = $data['views'];
                 }
+            } else {
+                return response()->json($response, 422);
             }
 
             $Tviews = 0;
@@ -334,6 +338,6 @@ class DashboardController extends Controller
             $response['planData'] = $planData;
         }
 
-        return response()->json($response);
+        return response()->json($response, $response['status'] === 1 ? 200 : 422);
     }
 }

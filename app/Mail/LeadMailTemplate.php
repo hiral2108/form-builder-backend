@@ -25,48 +25,21 @@ class LeadMailTemplate extends Mailable
         public array $emailSettings,
         public array $emailFields,
         public ?string $pageUrl = null,
-        public ?string $storeIdentifier = null
+        public ?string $storeIdentifier = null,
+        public array $allFormFields = []
     ) {
-        $this->newSubject = $this->emailSettings['subject'] ?: 'New Form Submission';
+        $rawSubject = $this->emailSettings['subject'] ?: 'New Form Submission';
+        $rawBody = $this->emailSettings['emailBody'] ?? '';
 
-        // Build email body content
-        $body = $this->emailSettings['emailBody'] ?? '';
+        $placeholderSource = ! empty($this->allFormFields) ? $this->allFormFields : $this->emailFields;
+        [$plainMap, $htmlMap] = $this->buildPlaceholderMaps($placeholderSource);
 
-        // Create a nice HTML table for the fields
-        $fieldsHtml = '<div style="margin-top: 20px; border-top: 1px solid #e2e8f0; padding-top: 20px;">';
-        $fieldsHtml .= '<h3 style="color: #1e293b; margin-bottom: 12px; font-size: 16px;">Submission Details</h3>';
-        $fieldsHtml .= '<table style="width: 100%; border-collapse: collapse; font-family: sans-serif; font-size: 14px; color: #334155;">';
-        $fieldsHtml .= '<tbody>';
+        $this->newSubject = $plainMap ? str_ireplace(array_keys($plainMap), array_values($plainMap), $rawSubject) : $rawSubject;
 
-        foreach ($this->emailFields as $field) {
-            $name = htmlspecialchars(is_scalar($field['field_name'] ?? null) ? (string) $field['field_name'] : 'Field');
-            $val = $field['value'] ?? '';
-            if (is_array($val)) {
-                $val = implode(', ', array_map(fn ($v) => is_scalar($v) ? (string) $v : '', $val));
-            }
-            $val = htmlspecialchars(is_scalar($val) ? (string) $val : '');
+        // Replace {field_key} placeholders with HTML-escaped submitted values
+        $body = $htmlMap ? str_ireplace(array_keys($htmlMap), array_values($htmlMap), $rawBody) : $rawBody;
 
-            $fieldsHtml .= '<tr style="border-bottom: 1px solid #f1f5f9;">';
-            $fieldsHtml .= '<td style="padding: 10px 0; font-weight: 600; width: 40%; color: #475569; vertical-align: top;">'.$name.'</td>';
-            $fieldsHtml .= '<td style="padding: 10px 0; color: #0f172a; vertical-align: top;">'.nl2br($val).'</td>';
-            $fieldsHtml .= '</tr>';
-        }
-
-        if ($this->pageUrl) {
-            $fieldsHtml .= '<tr style="border-bottom: 1px solid #f1f5f9;">';
-            $fieldsHtml .= '<td style="padding: 10px 0; font-weight: 600; color: #475569; vertical-align: top;">Submitted From Page</td>';
-            $fieldsHtml .= '<td style="padding: 10px 0; color: #0f172a; vertical-align: top;"><a href="'.htmlspecialchars($this->pageUrl).'" target="_blank">'.htmlspecialchars($this->pageUrl).'</a></td>';
-            $fieldsHtml .= '</tr>';
-        }
-
-        $fieldsHtml .= '</tbody></table></div>';
-
-        // Replace custom field placeholder [fields] if exists, otherwise append
-        if (stripos($body, '[fields]') !== false) {
-            $this->newContent = str_ireplace('[fields]', $fieldsHtml, $body);
-        } else {
-            $this->newContent = $body.$fieldsHtml;
-        }
+        $this->newContent = $body;
 
         // Log email
         ClientMailLog::create([
@@ -75,6 +48,61 @@ class LeadMailTemplate extends Mailable
             'content' => $this->newContent,
             'unique_id' => $this->storeIdentifier,
         ]);
+    }
+
+    /**
+     * Build case-insensitive {placeholder} => value replacement maps.
+     *
+     * @param  array<int, mixed>  $fields
+     * @return array{0: array<string, string>, 1: array<string, string>}
+     */
+    private function buildPlaceholderMaps(array $fields): array
+    {
+        $plainMap = [];
+        $htmlMap = [];
+        $firstName = null;
+        $lastName = null;
+
+        foreach ($fields as $field) {
+            if (! is_array($field) || ! is_string($field['field_name'] ?? null)) {
+                continue;
+            }
+
+            $rawName = trim($field['field_name']);
+            if ($rawName === '') {
+                continue;
+            }
+
+            $val = $field['value'] ?? '';
+            if (is_array($val)) {
+                $val = implode(', ', array_map(fn ($v) => is_scalar($v) ? (string) $v : '', $val));
+            }
+            $plainVal = is_scalar($val) ? (string) $val : '';
+            $htmlVal = nl2br(htmlspecialchars($plainVal, ENT_QUOTES, 'UTF-8'));
+
+            if (strcasecmp($rawName, 'First Name') === 0) {
+                $firstName = $plainVal;
+            } elseif (strcasecmp($rawName, 'Last Name') === 0) {
+                $lastName = $plainVal;
+            }
+
+            $keyRaw = strtolower((string) preg_replace('/\s+/', '_', $rawName));
+            $keyClean = strtolower((string) preg_replace('/\s+/', '_', trim((string) preg_replace('/[^a-zA-Z0-9 ]/', '', $rawName))));
+
+            foreach (array_unique(array_filter([$keyRaw, $keyClean])) as $slug) {
+                $token = '{'.$slug.'}';
+                $plainMap[$token] = $plainVal;
+                $htmlMap[$token] = $htmlVal;
+            }
+        }
+
+        if (($firstName !== null || $lastName !== null) && ! isset($plainMap['{name}'])) {
+            $fullName = trim(($firstName ?? '').' '.($lastName ?? ''));
+            $plainMap['{name}'] = $fullName;
+            $htmlMap['{name}'] = nl2br(htmlspecialchars($fullName, ENT_QUOTES, 'UTF-8'));
+        }
+
+        return [$plainMap, $htmlMap];
     }
 
     /**
@@ -90,18 +118,29 @@ class LeadMailTemplate extends Mailable
             subject: $this->newSubject,
         );
 
-        if (! empty($this->emailSettings['replyTo'])) {
-            $envelope->replyTo = [new Address($this->emailSettings['replyTo'])];
+        $replyTo = trim((string) ($this->emailSettings['replyTo'] ?? ''));
+        if ($replyTo !== '' && filter_var($replyTo, FILTER_VALIDATE_EMAIL) !== false) {
+            $envelope->replyTo = [new Address($replyTo)];
         }
 
         if (! empty($this->emailSettings['cc'])) {
-            $ccEmails = array_filter(array_map('trim', explode(',', $this->emailSettings['cc'])));
-            $envelope->cc = array_map(fn ($email) => new Address($email), $ccEmails);
+            $ccEmails = array_filter(
+                array_map('trim', explode(',', (string) $this->emailSettings['cc'])),
+                fn ($email) => filter_var($email, FILTER_VALIDATE_EMAIL) !== false
+            );
+            if (! empty($ccEmails)) {
+                $envelope->cc = array_map(fn ($email) => new Address($email), $ccEmails);
+            }
         }
 
         if (! empty($this->emailSettings['bcc'])) {
-            $bccEmails = array_filter(array_map('trim', explode(',', $this->emailSettings['bcc'])));
-            $envelope->bcc = array_map(fn ($email) => new Address($email), $bccEmails);
+            $bccEmails = array_filter(
+                array_map('trim', explode(',', (string) $this->emailSettings['bcc'])),
+                fn ($email) => filter_var($email, FILTER_VALIDATE_EMAIL) !== false
+            );
+            if (! empty($bccEmails)) {
+                $envelope->bcc = array_map(fn ($email) => new Address($email), $bccEmails);
+            }
         }
 
         return $envelope;
