@@ -17,7 +17,7 @@ class WidgetSettingController extends Controller
     public function save_widget_setting(Request $request)
     {
 
-        if (! $request->filled('widget_id')) {
+        if (! $request->filled('widget_id') || ! is_string($request->widget_id)) {
             return response()->json([
                 'status' => 0,
                 'message' => 'Form ID is required',
@@ -35,26 +35,51 @@ class WidgetSettingController extends Controller
             return response()->json([
                 'status' => 0,
                 'message' => 'Form not found or access denied',
-            ], 200);
+            ], 403);
         }
 
         $formFieldSettings = $request->input('form_field_setting', []);
-        if (! isset($formFieldSettings['fields']) || empty($formFieldSettings['fields'])) {
+        if (! is_array($formFieldSettings) || ! is_array($formFieldSettings['fields'] ?? null) || empty($formFieldSettings['fields'])) {
             return response()->json([
                 'status' => 0,
                 'message' => 'Please add at least one field',
-            ], 200);
+            ], 422);
         }
 
         if (count($formFieldSettings['fields']) === 1 && isset($formFieldSettings['fields'][0]['type']) && $formFieldSettings['fields'][0]['type'] === 'hidden') {
             return response()->json([
                 'status' => 0,
                 'message' => 'Please add at least one field',
-            ], 200);
+            ], 422);
         }
 
-        // Update widget status and updated details
-        $widget->widget_status = 1;
+        $isProUser = ((int) $userData->plan_id > 1);
+
+        if (! $isProUser) {
+            $proFieldTypes = ['dropdown', 'radio', 'checkboxes', 'datepicker', 'timepicker', 'fileupload', 'multiselect'];
+            $formFieldSettings['fields'] = array_values(array_filter(
+                (array) $formFieldSettings['fields'],
+                fn ($field) => ! in_array(strtolower((string) ($field['type'] ?? '')), $proFieldTypes, true)
+            ));
+
+            if (empty($formFieldSettings['fields'])) {
+                return response()->json([
+                    'status' => 0,
+                    'message' => 'Upgrade to Pro to use advanced form fields.',
+                ], 403);
+            }
+
+            $remainingIds = array_column($formFieldSettings['fields'], 'id');
+            if (! in_array($formFieldSettings['selectedFieldId'] ?? null, $remainingIds, true)) {
+                $formFieldSettings['selectedFieldId'] = $formFieldSettings['fields'][0]['id'] ?? null;
+            }
+        }
+
+        // Only activate automatically on the very first save (when no settings exist yet)
+        // so editing an inactive/paused form never silently re-publishes it.
+        if (! WidgetSetting::where('widget_id', $widget->unique_id)->exists()) {
+            $widget->widget_status = 1;
+        }
         $widget->updated_by = $userData->id;
         $widget->updated_at = now();
         $widget->update();
@@ -65,7 +90,25 @@ class WidgetSettingController extends Controller
         $formStyleSettings = json_encode($request->input('form_style_setting', []));
 
         $displayRuleSettings = $request->input('display_rule_setting', []);
-        if (isset($displayRuleSettings['custom_cta_file']) && ! empty($displayRuleSettings['custom_cta_file'])) {
+        if (is_array($displayRuleSettings)) {
+            $ctaFile = (string) ($displayRuleSettings['custom_cta_file'] ?? '');
+            $ctaUrl = (string) ($displayRuleSettings['custom_cta_url'] ?? '');
+            if (preg_match('/^(blob:|data:)/i', $ctaFile) || preg_match('/^(blob:|data:)/i', $ctaUrl) || strlen($ctaFile) > 255) {
+                $displayRuleSettings['custom_cta_file'] = '';
+                $displayRuleSettings['custom_cta_url'] = '';
+                if (($displayRuleSettings['cta_icon'] ?? '') === 'upload') {
+                    $displayRuleSettings['cta_icon'] = 'chat-lines';
+                }
+            }
+        }
+        if (! $isProUser && is_array($displayRuleSettings)) {
+            if (($displayRuleSettings['cta_icon'] ?? '') === 'upload') {
+                $displayRuleSettings['cta_icon'] = 'chat-lines';
+            }
+            $displayRuleSettings['custom_cta_file'] = '';
+            $displayRuleSettings['custom_cta_url'] = '';
+        }
+        if (is_array($displayRuleSettings) && ! empty($displayRuleSettings['custom_cta_file'])) {
             $existingImage = CtaImage::where('img_name', $displayRuleSettings['custom_cta_file'])->where('shop_id', $userData->id)->first();
 
             if (empty($existingImage)) {
@@ -87,6 +130,19 @@ class WidgetSettingController extends Controller
 
         $submissionSettingInput = $request->input('submission_setting', []);
         if (is_array($submissionSettingInput)) {
+            if (! $isProUser) {
+                $submissionSettingInput['sendEmail'] = false;
+                $submissionSettingInput['emailSettings'] = [
+                    'name' => '',
+                    'sendToEmail' => '',
+                    'subject' => '',
+                    'emailBody' => '',
+                    'replyTo' => '',
+                    'bcc' => '',
+                    'cc' => '',
+                    'selectedFields' => [],
+                ];
+            }
             if (array_key_exists('messageToShow', $submissionSettingInput)) {
                 $submissionSettingInput['messageToShow'] = sanitize_rich_html($submissionSettingInput['messageToShow']);
             }
@@ -109,17 +165,17 @@ class WidgetSettingController extends Controller
             'scroll_based_setting' => $scrollBasedSettings,
         ];
 
-        //        if ($userData->plan_id > 1) {
-        $data['page_rule_setting'] = json_encode($request->input('page_rule_setting', []));
-        $data['date_time_setting'] = json_encode($request->input('date_time_setting', []));
-        $data['day_hour_setting'] = json_encode($request->input('day_hour_setting', []));
-        $data['country_rule_setting'] = json_encode($request->input('country_rule_setting', []));
-        //        } else {
-        //            $data['page_rule_setting'] = json_encode([]);
-        //            $data['date_time_setting'] = json_encode([]);
-        //            $data['day_hour_setting'] = json_encode([]);
-        //            $data['country_rule_setting'] = json_encode([]);
-        //        }
+        if ($isProUser) {
+            $data['page_rule_setting'] = json_encode($request->input('page_rule_setting', []));
+            $data['date_time_setting'] = json_encode($request->input('date_time_setting', []));
+            $data['day_hour_setting'] = json_encode($request->input('day_hour_setting', []));
+            $data['country_rule_setting'] = json_encode($request->input('country_rule_setting', []));
+        } else {
+            $data['page_rule_setting'] = json_encode([]);
+            $data['date_time_setting'] = json_encode([]);
+            $data['day_hour_setting'] = json_encode([]);
+            $data['country_rule_setting'] = json_encode([]);
+        }
 
         $status = WidgetSetting::updateOrCreate(
             ['widget_id' => $widget->unique_id],
@@ -150,13 +206,13 @@ class WidgetSettingController extends Controller
         return response()->json([
             'status' => 0,
             'message' => 'Invalid request, please try again later',
-        ], 200);
+        ], 500);
 
     }
 
     public function get_widget_setting(Request $request)
     {
-        if (! $request->filled('widget_id')) {
+        if (! $request->filled('widget_id') || ! is_string($request->widget_id)) {
             return response()->json([
                 'status' => 0,
                 'message' => 'Form ID is required',
@@ -182,13 +238,23 @@ class WidgetSettingController extends Controller
             ], 403);
         }
 
+        // $widgetSetting = WidgetSetting::where('widget_id', $widget->unique_id)->first();
+
+        // if (! $widgetSetting) {
+        //     return response()->json([
+        //         'status' => 0,
+        //         'message' => 'Form setting not found',
+        //     ], 404);
+        // }
+
         $widgetSetting = WidgetSetting::where('widget_id', $widget->unique_id)->first();
 
         if (! $widgetSetting) {
             return response()->json([
-                'status' => 0,
-                'message' => 'Form setting not found',
-            ]);
+                'data' => null,
+                'status' => 1,
+                'message' => 'Default form settings loaded',
+            ], 200);
         }
 
         $response = [
@@ -214,11 +280,18 @@ class WidgetSettingController extends Controller
 
     public function upload_image(Request $request)
     {
+        $userData = $this->authUser($request);
+        $isEditorUpload = ($request->input('source') === 'editor');
+        if (! $isEditorUpload && (int) $userData->plan_id <= 1) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Upgrade to Pro to upload custom icons.',
+            ], 403);
+        }
+
         $request->validate([
             'image' => 'required|image|mimes:jpeg,png,jpg,gif,webp|max:1024',
         ]);
-
-        $userData = $this->authUser($request);
 
         $year = date('Y');
         $month = date('m');
@@ -260,6 +333,13 @@ class WidgetSettingController extends Controller
     public function remove_image(Request $request)
     {
         $userData = $this->authUser($request);
+
+        if (! is_string($request->image_name) || trim($request->image_name) === '') {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Valid image name is required',
+            ], 422);
+        }
 
         $existingImage = CtaImage::where('img_name', $request->image_name)->where('shop_id', $userData->id)->first();
         if (! $existingImage) {

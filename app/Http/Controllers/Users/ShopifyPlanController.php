@@ -50,44 +50,71 @@ class ShopifyPlanController extends Controller
 
         $userData = $this->authUser($request);
 
-        $plan_id = $request->post('plan_id');
-        $plan_typed = $request->post('plan_type');
-        $plan_type = ($plan_typed == 'yearly') ? 'Yearly' : 'Monthly';
-        $plan_name = $request->post('plan_name');
+        $request->validate([
+            'plan_id' => 'required|integer|min:1',
+            'plan_type' => 'nullable|string|in:monthly,yearly,Monthly,Yearly',
+            'plan_name' => 'nullable|string|max:255',
+        ]);
 
-        $plan_details = Plan::where('id', $plan_id)->first();
+        $plan_id = (int) $request->post('plan_id');
+        $plan_typed = strtolower((string) $request->post('plan_type'));
+        $plan_type = ($plan_typed === 'yearly') ? 'Yearly' : 'Monthly';
+
+        $plan_details = Plan::where('id', $plan_id)->where('is_deleted', 0)->first();
+        if (! $plan_details) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Invalid plan selected',
+            ], 422);
+        }
+
+        $plan_name = $request->post('plan_name') ?: $plan_details->name;
 
         $shop = $userData->shop_url;
         $token = $userData->token;
-        $params = [
+        $hasValidShop = Shopifyapi::isValidShopDomain($shop) && ! empty($token);
+
+        if ($plan_id !== 1 && ! $hasValidShop) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Shopify store connection is required for paid plans',
+            ], 422);
+        }
+
+        $shopifyapi = $hasValidShop ? new Shopifyapi([
             'shop_domain' => $shop,
             'token' => $token,
             'api_key' => config('services.shopify.key'),
             'secret' => config('services.shopify.secret'),
-        ];
-        $shopifyapi = new Shopifyapi($params);
+        ]) : null;
         $current_plan = $userData->plan_id;
 
         if ($plan_id == 1) {
+            if ((int) $current_plan === 1) {
+                return response()->json([
+                    'status' => 0,
+                    'message' => 'You are already on the Free plan',
+                ], 422);
+            }
+
             $shop_id = $userData->id;
-            if ($userData->charge_id != '0') {
+            if ($shopifyapi && ! empty($userData->charge_id) && $userData->charge_id != '0') {
                 try {
-                    $result = $shopifyapi->call('DELETE', '/admin/api/'.config('services.shopify.version').'/recurring_application_charges/'.$userData->charge_id.'.json');
-                    $planData = RecurringPlanCharge::where('store', $shop_id)->where('charge_id', $userData->charge_id)->first();
-                    $id = $planData->id;
-                    $planDetail = RecurringPlanCharge::find($id);
-                    $planDetail->is_deleted = 1;
-                    $planDetail->update();
-                } catch (ShopifyApiException $e) {
+                    $shopifyapi->call('DELETE', '/admin/api/'.config('services.shopify.version').'/recurring_application_charges/'.$userData->charge_id.'.json');
+                } catch (\Throwable $e) {
                     // Best-effort cleanup of the old recurring charge — Shopify often
                     // returns an error if it was already cancelled/expired on their
                     // side, which shouldn't block the merchant from downgrading.
                     Log::warning('Failed to cancel previous Shopify recurring charge during downgrade', [
                         'shop' => $shop,
                         'charge_id' => $userData->charge_id,
-                        'response' => $e->getResponse(),
+                        'error' => $e->getMessage(),
                     ]);
                 }
+
+                RecurringPlanCharge::where('store', $shop_id)
+                    ->where('charge_id', $userData->charge_id)
+                    ->update(['is_deleted' => 1]);
             }
 
             $names = $userData->shop_owner_name;
@@ -96,9 +123,9 @@ class ShopifyPlanController extends Controller
                 $old_plan_details = Plan::where('id', $current_plan)->first();
                 $price = '';
                 if ($plan_type == 'Monthly') {
-                    $price = $old_plan_details->month_price;
+                    $price = $old_plan_details->month_price ?? 0;
                 } else {
-                    $price = $old_plan_details->year_price;
+                    $price = $old_plan_details->year_price ?? 0;
                 }
                 if ($current_plan != 0 && $new_plan == 1) {
                     $downgradeMessage = ':sob: Shopify: '.config('services.shopify.name').', Plan is downgraded to '.$plan_name.' ('.$plan_type.')';
@@ -192,14 +219,19 @@ class ShopifyPlanController extends Controller
 
             $trialDays = config('services.shopify.trial_days');
 
+            $shopHandle = preg_replace('/\.myshopify\.com$/i', '', (string) $shop);
+            $apiKey = config('services.shopify.key');
+            $embeddedBase = ($shopHandle && $apiKey)
+                ? "https://admin.shopify.com/store/{$shopHandle}/apps/{$apiKey}"
+                : config('services.shopify.frontend_url');
+
             if ($plan_type == 'Yearly') {
 
-                $returnUrl = config('services.shopify.frontend_url').
-                    "/plan/annual?plan_secret_key={$planSecretKey}";
+                $returnUrl = "{$embeddedBase}/plan/annual?plan_secret_key={$planSecretKey}";
 
                 $payload = [
                     'recurring_application_charge' => [
-                        'name' => $plan_name,
+                        'name' => $plan_details->name,
                         'price' => (float) $plan_details->year_price,
                         'return_url' => $returnUrl,
                         'trial_days' => (int) $trialDays,
@@ -207,30 +239,48 @@ class ShopifyPlanController extends Controller
                     ],
                 ];
 
-                $response = ShopifyRest::post(
-                    $shop,
-                    $token,
-                    'recurring_application_charges.json',
-                    $payload
-                );
+                try {
+                    $shopifyRes = ShopifyRest::post(
+                        $shop,
+                        $token,
+                        'recurring_application_charges.json',
+                        $payload
+                    );
+                } catch (\Throwable $e) {
+                    Log::error('Failed to create yearly Shopify recurring charge', [
+                        'shop' => $shop,
+                        'plan_id' => $plan_id,
+                        'error' => $e->getMessage(),
+                    ]);
 
-                // ❌ API-level error
-                if ($response['status'] !== 201) {
                     return response()->json([
                         'status' => 0,
-                        'error' => $response,
+                        'message' => 'Unable to start checkout with Shopify. Please try again.',
                     ], 422);
                 }
 
-                $charge = $response['body']['recurring_application_charge'];
+                $confirmationUrl = $shopifyRes['body']['recurring_application_charge']['confirmation_url'] ?? null;
+                if (($shopifyRes['status'] ?? 0) !== 201 || empty($confirmationUrl)) {
+                    Log::error('Shopify yearly charge creation failed', [
+                        'shop' => $shop,
+                        'plan_id' => $plan_id,
+                        'status' => $shopifyRes['status'] ?? null,
+                        'body' => $shopifyRes['body'] ?? null,
+                    ]);
 
-                $response['confirmationUrl'] = $charge['confirmation_url'];
+                    return response()->json([
+                        'status' => 0,
+                        'message' => 'Unable to start checkout with Shopify. Please try again.',
+                    ], 422);
+                }
+
+                $response['confirmationUrl'] = $confirmationUrl;
             } else {
                 $shopifyPlan = Plan::where('id', $plan_id)->first();
                 $data = ['recurring_application_charge' => [
                     'name' => $shopifyPlan->name,
                     'price' => $plan_details->month_price,
-                    'return_url' => config('services.shopify.frontend_url').'/plan/month?plan_secret_key='.$planSecretKey,
+                    'return_url' => "{$embeddedBase}/plan/month?plan_secret_key={$planSecretKey}",
                     'test' => $test,
                     'trial_days' => config('services.shopify.trial_days'),
                 ],
@@ -263,11 +313,11 @@ class ShopifyPlanController extends Controller
 
                     $response['confirmationUrl'] = $result['confirmation_url'];
 
-                } catch (ShopifyApiException $e) {
+                } catch (\Throwable $e) {
                     Log::error('Failed to create Shopify recurring charge', [
                         'shop' => $shop,
                         'plan_id' => $plan_id,
-                        'response' => $e->getResponse(),
+                        'error' => $e->getMessage(),
                     ]);
 
                     return response()->json([
@@ -293,15 +343,17 @@ class ShopifyPlanController extends Controller
         $plan_secret_key = $request->post('planSecretKey');
         $charge_id = $request->post('chargeId');
 
-        if (!$plan_secret_key || !$charge_id) {
-            $response['message'] = 'Missing charge details or secret key';
-            return response()->json($response);
+        if (! is_string($plan_secret_key) || trim($plan_secret_key) === '' || (! is_string($charge_id) && ! is_int($charge_id)) || trim((string) $charge_id) === '' || ! ctype_digit(trim((string) $charge_id))) {
+            $response['message'] = 'Missing or invalid charge details or secret key';
+            return response()->json($response, 422);
         }
+
+        $charge_id = trim((string) $charge_id);
 
         $userData = AdminUser::where('plan_secret_key', $plan_secret_key)->first();
         if (!$userData) {
             $response['message'] = 'User not found for this plan request';
-            return response()->json($response);
+            return response()->json($response, 404);
         }
 
         // The plan_secret_key alone isn't enough to trust this request — it's
@@ -314,6 +366,11 @@ class ShopifyPlanController extends Controller
 
         $shop = $userData->shop_url;
         $token = $userData->token;
+
+        if (! Shopifyapi::isValidShopDomain($shop) || empty($token)) {
+            $response['message'] = 'Shopify store connection is required';
+            return response()->json($response, 422);
+        }
 
         try {
             $params = [
@@ -492,8 +549,10 @@ class ShopifyPlanController extends Controller
             }
         } catch (\Throwable $e) {
             \Illuminate\Support\Facades\Log::error('Annual charge error: '.$e->getMessage());
-            $response['status'] = 0;
-            $response['message'] = $e->getMessage();
+            return response()->json([
+                'status' => 0,
+                'message' => 'Unable to verify charge with Shopify. Please try again.',
+            ], 502);
         }
 
         return response()->json($response);
@@ -708,8 +767,10 @@ class ShopifyPlanController extends Controller
             }
         } catch (\Throwable $e) {
             \Illuminate\Support\Facades\Log::error('Monthly charge error: '.$e->getMessage());
-            $response['status'] = 0;
-            $response['message'] = $e->getMessage();
+            return response()->json([
+                'status' => 0,
+                'message' => 'Unable to verify charge with Shopify. Please try again.',
+            ], 502);
         }
 
         return response()->json($response);

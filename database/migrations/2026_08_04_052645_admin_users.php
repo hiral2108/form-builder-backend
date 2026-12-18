@@ -23,7 +23,7 @@ return new class extends Migration
             $table->integer('visitors')->default(0);
             $table->integer('plan_id')->default(0);
             $table->string('shop_owner_name')->nullable();
-            $table->string('shop_url');
+            $table->string('shop_url')->nullable();
             $table->string('shop_hash')->nullable();
             $table->string('domain')->nullable();
             $table->string('address1')->nullable();
@@ -35,7 +35,7 @@ return new class extends Migration
             $table->tinyInteger('mail_status')->default(0);
             $table->string('main_domain')->nullable();
             $table->string('shopify_plan')->nullable();
-            $table->text('token');
+            $table->text('token')->nullable();
             $table->string('refresh_token')->nullable();
             $table->timestamp('token_expires_at')->nullable();
             $table->tinyInteger('is_active')->default(0);

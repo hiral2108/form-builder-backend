@@ -52,6 +52,7 @@ class HourlyUpdate extends Command
             ->chunkById(100, function ($users) {
                 foreach ($users as $user) {
                     $user->visitors = 0;
+                    $user->is_sent_visitor_limit_mail = 0;
                     $user->next_reset_date = $user->plan_type === 'Yearly'
                         ? now()->addMonth()->toDateString()
                         : now()->addDays(30)->toDateString();

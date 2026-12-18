@@ -21,4 +21,9 @@ class Admin extends Model
         'updated_at',
         'deleted_at'
     ];
+
+    protected $hidden = [
+        'password',
+        'remember_token',
+    ];
 }

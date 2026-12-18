@@ -16,27 +16,42 @@ class SubmissionController extends Controller
     {
         $userData = $this->authUser($request);
 
-        $limit = $request->input('limit', config('global.pagination_limit', 10));
+        $limitInput = $request->input('limit');
+        $defaultLimit = max(1, min((int) config('global.pagination_limit', 10), 100));
+
+        if ($limitInput === null || $limitInput === '') {
+            $limit = $defaultLimit;
+        } elseif (is_bool($limitInput) || filter_var($limitInput, FILTER_VALIDATE_INT) === false || (int) $limitInput < 1 || (int) $limitInput > 100) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Limit must be an integer between 1 and 100',
+            ], 422);
+        } else {
+            $limit = (int) $limitInput;
+        }
 
         // Start building the query
         $query = Submission::select('submissions.*', 'widgets.title as widget_title', 'widgets.unique_id as widget_unique_id')
             ->join('widgets', 'widgets.id', '=', 'submissions.widget_id')
-            ->where('widgets.user_id', $userData->id)
-            ->where('widgets.is_deleted', 0);
+            ->where('widgets.user_id', $userData->id);
 
-        // Search filter
+        // Search filter (form name only)
         $search = $request->input('search');
-        if (! empty($search)) {
-            $query->where(function ($q) use ($search) {
-                $q->where('submissions.page_url', 'like', '%'.$search.'%')
-                    ->orWhere('submissions.ip_address', 'like', '%'.$search.'%')
-                    ->orWhere('widgets.title', 'like', '%'.$search.'%')
-                    ->orWhere('submissions.fields', 'like', '%'.$search.'%');
-            });
+        if (is_string($search) && trim($search) !== '') {
+            $query->where('widgets.title', 'like', '%'.trim($search).'%');
         }
 
         // Time filter
-        $time = $request->input('time', 'all_time');
+        $time = $request->input('time') ?? 'all_time';
+        $allowedFilters = ['all_time', 'today', 'yesterday', 'last_7_days', 'last_30_days', 'this_month', 'last_month', 'custom'];
+
+        if (! is_string($time) || ! in_array($time, $allowedFilters, true)) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Invalid filter selected',
+            ], 422);
+        }
+
         $startDate = null;
         $endDate = null;
 
@@ -59,10 +74,15 @@ class SubmissionController extends Controller
             $startDate = date('Y-m-01 00:00:00', strtotime('first day of last month'));
             $endDate = date('Y-m-t 23:59:59', strtotime('last day of last month'));
         } elseif ($time === 'custom') {
-            if ($request->filled('start_date') && $request->filled('end_date')) {
-                $startDate = date('Y-m-d 00:00:00', strtotime($request->input('start_date')));
-                $endDate = date('Y-m-d 23:59:59', strtotime($request->input('end_date')));
+            $range = parse_valid_date_range($request->input('start_date'), $request->input('end_date'));
+            if (! $range) {
+                return response()->json([
+                    'status' => 0,
+                    'message' => 'Valid start and end dates are required',
+                ], 422);
             }
+            $startDate = date('Y-m-d 00:00:00', $range[0]);
+            $endDate = date('Y-m-d 23:59:59', $range[1]);
         }
 
         if ($startDate && $endDate) {
@@ -89,10 +109,13 @@ class SubmissionController extends Controller
         $userData = $this->authUser($request);
 
         $ids = is_array($request->id) ? $request->id : [$request->id];
-        $ids = array_values(array_filter($ids, fn ($id) => ! empty($id)));
+        $ids = array_values(array_filter($ids, fn ($id) => is_scalar($id) && trim((string) $id) !== ''));
 
         if (empty($ids)) {
-            return response()->json($response);
+            return response()->json([
+                'status' => 0,
+                'message' => 'Valid submission ID is required',
+            ], 422);
         }
 
         // Only delete submissions belonging to a widget owned by the authenticated
@@ -147,19 +170,23 @@ class SubmissionController extends Controller
             ->where('widgets.user_id', $userData->id)
             ->where('widgets.is_deleted', 0);
 
-        // Search filter
+        // Search filter (form name only)
         $search = $request->input('search');
-        if (! empty($search)) {
-            $query->where(function ($q) use ($search) {
-                $q->where('submissions.page_url', 'like', '%'.$search.'%')
-                    ->orWhere('submissions.ip_address', 'like', '%'.$search.'%')
-                    ->orWhere('widgets.title', 'like', '%'.$search.'%')
-                    ->orWhere('submissions.fields', 'like', '%'.$search.'%');
-            });
+        if (is_string($search) && trim($search) !== '') {
+            $query->where('widgets.title', 'like', '%'.trim($search).'%');
         }
 
         // Time filter
-        $time = $request->input('time', 'all_time');
+        $time = $request->input('time') ?? 'all_time';
+        $allowedFilters = ['all_time', 'today', 'yesterday', 'last_7_days', 'last_30_days', 'this_month', 'last_month', 'custom'];
+
+        if (! is_string($time) || ! in_array($time, $allowedFilters, true)) {
+            return response()->json([
+                'status' => 0,
+                'message' => 'Invalid filter selected',
+            ], 422);
+        }
+
         $startDate = null;
         $endDate = null;
 
@@ -182,10 +209,15 @@ class SubmissionController extends Controller
             $startDate = date('Y-m-01 00:00:00', strtotime('first day of last month'));
             $endDate = date('Y-m-t 23:59:59', strtotime('last day of last month'));
         } elseif ($time === 'custom') {
-            if ($request->filled('start_date') && $request->filled('end_date')) {
-                $startDate = date('Y-m-d 00:00:00', strtotime($request->input('start_date')));
-                $endDate = date('Y-m-d 23:59:59', strtotime($request->input('end_date')));
+            $range = parse_valid_date_range($request->input('start_date'), $request->input('end_date'));
+            if (! $range) {
+                return response()->json([
+                    'status' => 0,
+                    'message' => 'Valid start and end dates are required',
+                ], 422);
             }
+            $startDate = date('Y-m-d 00:00:00', $range[0]);
+            $endDate = date('Y-m-d 23:59:59', $range[1]);
         }
 
         if ($startDate && $endDate) {
@@ -195,20 +227,38 @@ class SubmissionController extends Controller
         $submissions = $query->orderBy('submissions.created_at', 'desc')->get();
 
         $uniqueFields = [];
-        foreach ($submissions as $sub) {
+        $mappedSubmissions = [];
+        foreach ($submissions as $idx => $sub) {
+            $counts = [];
+            $fieldsMap = [];
             $fields = $sub->fields;
             if (is_array($fields)) {
                 foreach ($fields as $field) {
                     $fieldName = $field['field_name'] ?? ($field['name'] ?? null);
-                    if ($fieldName && ! in_array($fieldName, $uniqueFields)) {
-                        $uniqueFields[] = $fieldName;
+                    if (! $fieldName) {
+                        continue;
                     }
+                    $counts[$fieldName] = ($counts[$fieldName] ?? 0) + 1;
+                    $colKey = $counts[$fieldName] === 1
+                        ? $fieldName
+                        : $fieldName.' ('.$counts[$fieldName].')';
+
+                    if (! in_array($colKey, $uniqueFields, true)) {
+                        $uniqueFields[] = $colKey;
+                    }
+
+                    $val = $field['value'] ?? '';
+                    if (is_array($val)) {
+                        $val = implode(', ', $val);
+                    }
+                    $fieldsMap[$colKey] = $val;
                 }
             }
+            $mappedSubmissions[$idx] = $fieldsMap;
         }
 
         $data_rows = [];
-        foreach ($submissions as $sub) {
+        foreach ($submissions as $idx => $sub) {
             $row = [];
             $row['widget_name'] = $sub->widget_title;
             $row['ip_address'] = $sub->ip_address;
@@ -216,20 +266,7 @@ class SubmissionController extends Controller
             $row['device'] = $sub->is_from_mobile ? 'Mobile' : 'Desktop';
             $row['created_on'] = $sub->created_at;
 
-            $fieldsMap = [];
-            if (is_array($sub->fields)) {
-                foreach ($sub->fields as $field) {
-                    $name = $field['field_name'] ?? ($field['name'] ?? null);
-                    if ($name) {
-                        $val = $field['value'] ?? '';
-                        if (is_array($val)) {
-                            $val = implode(', ', $val);
-                        }
-                        $fieldsMap[$name] = $val;
-                    }
-                }
-            }
-
+            $fieldsMap = $mappedSubmissions[$idx];
             foreach ($uniqueFields as $uf) {
                 $row[$uf] = $fieldsMap[$uf] ?? '';
             }

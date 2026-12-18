@@ -228,7 +228,6 @@ class Shopifyapi {
     }
 
     public function directRequest($shop, $token, $method, $path, $params = '', $payload = '', $request_headers = array()) {
-        ini_set('display_errors', 1);
         $baseurl = "https://$shop/";
 
         $url = $baseurl . ltrim($path, '/');
@@ -256,7 +255,6 @@ class Shopifyapi {
     }
 
     public function directDiscountRequest($shop, $token, $method, $path, $params = '', $payload = '', $request_headers = array()) {
-        ini_set('display_errors', 1);
         $baseurl = "https://$shop/";
 
         $url = $baseurl . ltrim($path, '/');

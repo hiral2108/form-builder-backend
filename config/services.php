@@ -52,6 +52,7 @@ return [
         'trial_days' => env('TRIAL_DAYS'),
         'frontend_url' => env('FRONTEND_URL'),
         'image_url' => env('APP_IMAGE_URL'),
+        'logo_url' => env('LOGO_URL'),
     ],
 
 ];

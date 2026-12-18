@@ -6,7 +6,6 @@ use App\Http\Controllers\Controller;
 use App\Models\AdminUser;
 use App\Models\UserToken;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Tymon\JWTAuth\Facades\JWTAuth;
@@ -54,7 +53,7 @@ class AuthController extends Controller
 
         $userToken = new UserToken;
         $userToken->user_token = $token;
-        $userToken->ip = $_SERVER['REMOTE_ADDR'];
+        $userToken->ip = $request->ip() ?? ($_SERVER['REMOTE_ADDR'] ?? '');
         $userToken->shop_id = $adminUser->id;
         $userToken->save();
 
@@ -73,40 +72,25 @@ class AuthController extends Controller
 
         $user = AdminUser::where('email', $request->email)->first();
 
-        if (! $user) {
-            return response()->json(['access_token' => null, 'message' => 'User not found'], 404);
+        if (! $user || empty($user->password) || ! Hash::check((string) $request->password, $user->password)) {
+            return response()->json(['access_token' => null, 'message' => 'Invalid Credentials'], 401);
         }
 
-        // Verify password against admins table (master password) only
-        $admins = DB::table('admins')->where('is_deleted', 0)->get();
-        $passwordMatchesAdmin = false;
-
-        foreach ($admins as $admin) {
-            if (Hash::check($request->password, $admin->password)) {
-                $passwordMatchesAdmin = true;
-                break;
-            }
+        if ($request->has('remember_me') && $request->remember_me == 1) {
+            JWTAuth::factory()->setTTL(43200); // 30 days
+        } else {
+            JWTAuth::factory()->setTTL(config('jwt.ttl', 60));
         }
 
-        if ($passwordMatchesAdmin) {
-            if ($request->has('remember_me') && $request->remember_me == 1) {
-                JWTAuth::factory()->setTTL(43200); // 30 days
-            } else {
-                JWTAuth::factory()->setTTL(config('jwt.ttl', 60));
-            }
+        $token = JWTAuth::fromUser($user);
 
-            $token = JWTAuth::fromUser($user);
+        $userToken = new UserToken;
+        $userToken->user_token = $token;
+        $userToken->ip = $request->ip() ?? $_SERVER['REMOTE_ADDR'];
+        $userToken->shop_id = $user->id;
+        $userToken->save();
 
-            $userToken = new UserToken;
-            $userToken->user_token = $token;
-            $userToken->ip = $request->ip() ?? $_SERVER['REMOTE_ADDR'];
-            $userToken->shop_id = $user->id;
-            $userToken->save();
-
-            return response()->json(['access_token' => $token, 'message' => 'Logged In successfully'], 200);
-        }
-
-        return response()->json(['access_token' => null, 'message' => 'Invalid Credentials'], 401);
+        return response()->json(['access_token' => $token, 'message' => 'Logged In successfully'], 200);
     }
 
     public function get_user_data(Request $request)
@@ -145,25 +129,27 @@ class AuthController extends Controller
 
         $oldToken = preg_replace('/^Bearer\s+/i', '', $bearer);
 
+        $userTokenRow = UserToken::where('user_token', $oldToken)->first();
+        if (! $userTokenRow) {
+            return response()->json(['error' => 'Token revoked or not found'], 401);
+        }
+
+        $user = AdminUser::find($userTokenRow->shop_id);
+        if (! $user || ($user->platform === 'shopify' && ! $user->is_active)) {
+            $userTokenRow->delete();
+
+            return response()->json(['error' => 'Account inactive or uninstalled'], 401);
+        }
+
         try {
             $newToken = JWTAuth::setToken($oldToken)->refresh();
         } catch (\Throwable $e) {
             return response()->json(['error' => 'Unable to refresh token'], 401);
         }
 
-        $userTokenRow = UserToken::where('user_token', $oldToken)->first();
-        if ($userTokenRow) {
-            $userTokenRow->user_token = $newToken;
-            $userTokenRow->save();
-        } else {
-            $subject = JWTAuth::setToken($newToken)->getPayload()->get('sub');
-            $userToken = new UserToken;
-            $userToken->user_token = $newToken;
-            $userToken->ip = $request->ip() ?? $_SERVER['REMOTE_ADDR'];
-            $userToken->shop_id = $subject;
-            $userToken->save();
-        }
+        $userTokenRow->user_token = $newToken;
+        $userTokenRow->save();
 
-        return response()->json(['access_token' => $newToken], 200);
+        return response()->json(['access_token' => $newToken], 200); 
     }
 }

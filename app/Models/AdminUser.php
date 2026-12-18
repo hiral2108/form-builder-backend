@@ -61,6 +61,16 @@ class AdminUser extends Authenticatable implements JWTSubject
 
     protected $table = 'admin_users';
 
+    protected $hidden = [
+        'password',
+        'token',
+        'refresh_token',
+        'token_expires_at',
+        'plan_secret_key',
+        'remember_token',
+        'unique_key',
+    ];
+
     /**
      * Get the attributes that should be cast.
      *
